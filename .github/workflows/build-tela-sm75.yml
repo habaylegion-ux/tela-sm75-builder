@@ -1,0 +1,106 @@
+name: Build tela (sm_75 / Tesla T4 / CUDA 13.0)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tela_ref:
+        description: "sfumato-ai/tela 分支或标签（默认 main）"
+        required: true
+        default: "main"
+      parallel_jobs:
+        description: "并行编译数（公开仓库 4核16G 建议 3；私有仓库 2核7G 建议 1）"
+        required: true
+        default: "3"
+
+permissions:
+  contents: write
+
+jobs:
+  build-sm75:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: 1. 清理 Runner 磁盘空间
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup
+          df -h /
+
+      - name: 2. 安装 CUDA 13.0 编译工具链与基础依赖
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            wget gnupg ca-certificates git cmake ninja-build g++-13 gcc-13
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          rm -f cuda-keyring_1.1-1_all.deb
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            cuda-compiler-13-0 cuda-libraries-dev-13-0
+          echo "/usr/local/cuda-13.0/bin" >> "$GITHUB_PATH"
+          /usr/local/cuda-13.0/bin/nvcc --version
+          g++-13 --version | head -n 1
+          cmake --version | head -n 1
+
+      - name: 3. 拉取 sfumato-ai/tela 源码
+        run: |
+          git clone --recursive --depth 1 -b "${{ inputs.tela_ref }}" \
+            https://github.com/sfumato-ai/tela.git tela_src
+          cd tela_src
+          COMMIT_SHA=$(git rev-parse --short HEAD)
+          COMMIT_MSG=$(git log -1 --pretty=%s)
+          echo "COMMIT_SHA=$COMMIT_SHA" >> "$GITHUB_ENV"
+          echo "COMMIT_MSG=$COMMIT_MSG" >> "$GITHUB_ENV"
+          echo "编译提交: $COMMIT_SHA - $COMMIT_MSG"
+
+      - name: 4. 编译 sm_75 (Tesla T4 / RTX 20系)
+        run: |
+          cd tela_src
+          cmake -S native -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES=75 \
+            -DCMAKE_CXX_COMPILER=g++-13 \
+            -DCMAKE_CUDA_HOST_COMPILER=g++-13 \
+            -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.0/bin/nvcc \
+            -DCMAKE_INSTALL_PREFIX=/tmp/tela_dist
+          cmake --build build --parallel "${{ inputs.parallel_jobs }}"
+          cmake --install build
+
+          # 一并打包 presets/ 与 assets/（Tela-H3-Studio 需要）
+          for d in presets assets; do
+            if [ -d "$d" ]; then
+              cp -r "$d" /tmp/tela_dist/
+            fi
+          done
+
+      - name: 5. 打包 tela_sm75_bin.tar.gz
+        run: |
+          cat > /tmp/tela_dist/BUILD_INFO.txt <<EOF
+          repo=sfumato-ai/tela
+          ref=${{ inputs.tela_ref }}
+          commit=${COMMIT_SHA}
+          arch=sm_75
+          cuda=13.0
+          built_at=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          EOF
+          ls -la /tmp/tela_dist /tmp/tela_dist/bin
+          tar -czf tela_sm75_bin.tar.gz -C /tmp/tela_dist .
+          ls -lh tela_sm75_bin.tar.gz
+
+      - name: 6. 发布到 GitHub Release (固定标签 sm75-latest)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: sm75-latest
+          name: "tela sm_75 Linux (CUDA 13.0) - ${{ env.COMMIT_SHA }}"
+          body: |
+            自动编译的 `sfumato-ai/tela` Linux x86_64 预编译包（适配 Tesla T4 / RTX 20系 `sm_75`，CUDA 13.0）。
+            - 上游分支/标签: `${{ inputs.tela_ref }}`
+            - 上游提交: `${{ env.COMMIT_SHA }}` (${{ env.COMMIT_MSG }})
+
+            在 Kaggle Notebook 的 Cell 1 中填入以下直链即可跳过编译：
+            ```python
+            PREBUILT_TELA_TARBALL = "https://github.com/${{ github.repository }}/releases/download/sm75-latest/tela_sm75_bin.tar.gz"
+            ```
+          files: tela_sm75_bin.tar.gz
+          make_latest: true
